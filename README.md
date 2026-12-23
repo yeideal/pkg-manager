@@ -11,20 +11,95 @@
 - Jenkins 构建关联、CI 上传令牌、发布 Tag 和 Webhook 配置
 - 历史版本保留、锁定、渠道包及构建附件
 
-## Docker 部署
+## 快速部署：Docker Compose（推荐）
 
-需要 Docker Engine（或 Docker Desktop）及 Compose V2，以及 openssl。推荐至少 4 GB 可用内存。
-
-下载 [Releases](https://github.com/yeideal/pkg-manager/releases) 中的部署包，解压后：
+需要 Docker Engine（或 Docker Desktop）、Compose V2、curl、unzip 与 openssl。建议至少 4 GB 可用内存。镜像支持 Linux amd64 / arm64（Mac 上 Docker Desktop 同样可以使用），无需 GitHub 登录。
 
 ```sh
+mkdir pkg-manager && cd pkg-manager
+curl -fL -o pkg-manager-deploy.zip https://github.com/yeideal/pkg-manager/releases/download/v2.0.1/pkg-manager-2.0.1-deploy.zip
+unzip pkg-manager-deploy.zip
 sh setup.sh
 docker compose up -d
+docker compose ps
 ```
 
-打开 http://127.0.0.1:8089 。默认管理账号为 `admin`，初始密码位于自己生成的 `.env` 中。首次登录后可在后台修改密码。部署默认仅监听本机。镜像使用 GHCR，无需 GitHub 登录即可拉取公开发行版。
+打开 **http://127.0.0.1:8089**，管理后台为 **http://127.0.0.1:8089/admin**。默认账号 `admin`，初始密码在自己生成的 `.env` 文件中：
 
-MySQL 和 S3 兼容对象存储均使用本地 Docker 数据卷持久化，不需要准备第三方云账户。首次启动可能需要几分钟。请不要删除 `.env` 或执行 `docker compose down -v`；后者会删除存储的数据。
+```sh
+grep '^ADMIN_PASSWORD=' .env
+```
+
+首次启动时，Compose 自动准备 MySQL、S3 兼容对象存储、应用配置与数据卷，无需第三方云账号。首次拉镜像和初始化数据库可能需要几分钟。请不要删除 `.env` 或执行 `docker compose down -v`；后者会删除持久化数据。
+
+## Docker run：接入已有 MySQL 和 S3（进阶）
+
+应用镜像本身不包含数据库和对象存储。如果已经有运行中的 MySQL 8 与 S3 兼容存储（如 MinIO），先创建独立数据库 `pkg_manager`、数据库账号、私有 S3 存储桶 `packages` 和对应读写凭据。确保容器能够访问这两个服务。下面假设它们已在名为 `my-services` 的 Docker 网络中，网络别名为 `mysql` 和 `storage`（S3 API 端口 9000）；按实际情况替换。
+
+在本机创建 `key.conf`，将所有占位符替换为自己的值，文件不要提交到 GitHub：
+
+```properties
+db-url=jdbc:mysql://mysql:3306/pkg_manager?serverTimezone=UTC
+db-name=pkg_manager
+db-user=YOUR_DB_USER
+db-password=YOUR_DB_PASSWORD
+minio.endpoint=http://storage:9000
+minio.access-key=YOUR_S3_ACCESS_KEY
+minio.secret-key=YOUR_S3_SECRET_KEY
+minio.bucket=packages
+admin.username=admin
+admin.password=YOUR_LONG_RANDOM_PASSWORD
+```
+
+初始化命名卷（重复执行不会覆盖已有配置），然后启动：
+
+```sh
+chmod 600 key.conf
+docker pull ghcr.io/yeideal/pkg-manager:2.0.1
+docker volume create pkg-manager-config
+docker volume create pkg-manager-data
+
+docker run --rm -i --user 0:0 \
+  -v pkg-manager-config:/app/config \
+  -v pkg-manager-data:/app/data \
+  --entrypoint /bin/sh ghcr.io/yeideal/pkg-manager:2.0.1 -ec '
+    umask 077
+    mkdir -p /app/config /app/data/packages
+    if [ ! -e /app/config/key.conf ]; then cat > /app/config/key.conf; fi
+    chown 10001:10001 /app/config /app/config/key.conf /app/data /app/data/packages
+    chmod 700 /app/config
+    chmod 600 /app/config/key.conf
+  ' < key.conf
+
+docker run -d --name pkg-manager --restart unless-stopped \
+  --network my-services \
+  -p 127.0.0.1:8089:8080 \
+  -e APP_STORAGE_MIGRATE_ICONS=false \
+  -v pkg-manager-config:/app/config \
+  -v pkg-manager-data:/app/data \
+  ghcr.io/yeideal/pkg-manager:2.0.1
+```
+
+如果数据库或对象存储在其他主机上，把配置里的主机名和端口调整为容器可达的实际地址。不要将数据库或对象存储管理端口暴露到公网。生产环境使用受信任的 TLS。
+
+## 快速接入 Jenkins / 其他 CI
+
+1. 在管理后台的 Jenkins 配置区域生成 **CI 上传令牌**。
+2. 在 Jenkins Credentials 中把令牌保存为 Secret text（例如凭据 ID `pkg-ci-token`）；其他 CI 使用同等的加密 Secret。不要写到仓库或日志中。
+3. 构建完成后执行以下上传命令（`PKG_MANAGER_URL` 应是 CI 机器能够访问的服务地址，不是容器外不可见的 localhost）：
+
+```sh
+# APK、IPA 都可以；先发布到测试版本，确认后再使用 release
+curl -fsS "${PKG_MANAGER_URL}/api/ci/builds?releaseType=test" \
+  -H "Authorization: Bearer ${PKG_CI_TOKEN}" \
+  -F "file=@${APK_OR_IPA_PATH}" \
+  -F "jobName=${JOB_NAME}" \
+  -F "buildNumber=${BUILD_NUMBER}" \
+  -F "gitCommit=${GIT_COMMIT:-}" \
+  -F "gitBranch=${GIT_BRANCH:-}"
+```
+
+上传成功后在后台选择对应应用查看版本、构建信息及安装链接。正式版本将 `releaseType=test` 改为 `release`；如需上传加固包，可增加 `-F "hardened=@path/to/hardened.apk"`。iOS 包应当由现有签名流程产生。
 
 ### 局域网与 HTTPS
 
