@@ -32,6 +32,15 @@ grep '^ADMIN_PASSWORD=' .env
 
 首次启动时，Compose 自动准备 MySQL、S3 兼容对象存储、应用配置与数据卷，无需第三方云账号。首次拉镜像和初始化数据库可能需要几分钟。请不要删除 `.env` 或执行 `docker compose down -v`；后者会删除持久化数据。
 
+**同一台电脑运行多个独立实例：** 仅换一个目录并不能隔离实例，因为默认 Compose 项目名是 `pkg-manager`。在第二个全新目录解压、运行 `sh setup.sh` 后，将该目录 `.env` 中的 `HTTP_PORT` 从 `8089` 改为未占用的端口（例如 `8090`），并始终使用独立项目名：
+
+```sh
+docker compose -p pkg-manager-demo up -d
+docker compose -p pkg-manager-demo ps
+```
+
+然后访问 `http://127.0.0.1:8090/admin`。后续停止、升级或查看日志也应保留相同的 `-p pkg-manager-demo` 参数。不要在已有实例所在目录重新生成密码；密码和数据卷应一起备份。
+
 ## Docker run：接入已有 MySQL 和 S3（进阶）
 
 应用镜像本身不包含数据库和对象存储。如果已经有运行中的 MySQL 8 与 S3 兼容存储（如 MinIO），先创建独立数据库 `pkg_manager`、数据库账号、私有 S3 存储桶 `packages` 和对应读写凭据。确保容器能够访问这两个服务。下面假设它们已在名为 `my-services` 的 Docker 网络中，网络别名为 `mysql` 和 `storage`（S3 API 端口 9000）；按实际情况替换。
