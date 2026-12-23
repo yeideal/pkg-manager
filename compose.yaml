@@ -1,0 +1,84 @@
+name: pkg-manager
+services:
+  database:
+    image: mysql:8.4
+    restart: unless-stopped
+    environment:
+      MYSQL_DATABASE: pkg_manager
+      MYSQL_USER: pkg_manager
+      MYSQL_PASSWORD: "${DB_PASSWORD:?Run setup.sh first}"
+      MYSQL_ROOT_PASSWORD: "${DB_ROOT_PASSWORD:?Run setup.sh first}"
+    volumes:
+      - database:/var/lib/mysql
+    healthcheck:
+      test: ["CMD-SHELL", "mysql --user=\"$$MYSQL_USER\" --password=\"$$MYSQL_PASSWORD\" --database=\"$$MYSQL_DATABASE\" -e 'SELECT 1' >/dev/null 2>&1"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+  storage:
+    image: chrislusf/seaweedfs:4.59
+    restart: unless-stopped
+    environment:
+      AWS_ACCESS_KEY_ID: "${S3_ACCESS_KEY:?Run setup.sh first}"
+      AWS_SECRET_ACCESS_KEY: "${S3_SECRET_KEY:?Run setup.sh first}"
+      S3_BUCKET: packages
+      WEED_ADMIN_PASSWORD: "${S3_ADMIN_PASSWORD:?Run setup.sh first}"
+    volumes:
+      - storage:/data
+  config-init:
+    image: "${PKG_IMAGE:-ghcr.io/yeideal/pkg-manager:2.0.1}"
+    user: "0:0"
+    restart: "no"
+    entrypoint: ["/bin/sh","-ec"]
+    command:
+      - |
+        umask 077
+        mkdir -p /app/config /app/data/packages
+        if [ ! -f /app/config/key.conf ]; then
+          printf '%s\n' 'minio.endpoint=http://storage:8333' "minio.access-key=$$S3_ACCESS_KEY" "minio.secret-key=$$S3_SECRET_KEY" 'minio.bucket=packages' 'db-url=jdbc:mysql://database:3306/pkg_manager?allowPublicKeyRetrieval=true&useSSL=false&serverTimezone=UTC' 'db-name=pkg_manager' 'db-user=pkg_manager' "db-password=$$DB_PASSWORD" 'admin.username=admin' "admin.password=$$ADMIN_PASSWORD" > /app/config/key.conf
+        fi
+        chown 10001:10001 /app/config /app/config/key.conf /app/data /app/data/packages
+        chmod 700 /app/config
+        chmod 600 /app/config/key.conf
+    environment:
+      S3_ACCESS_KEY: "${S3_ACCESS_KEY:?Run setup.sh first}"
+      S3_SECRET_KEY: "${S3_SECRET_KEY:?Run setup.sh first}"
+      DB_PASSWORD: "${DB_PASSWORD:?Run setup.sh first}"
+      ADMIN_PASSWORD: "${ADMIN_PASSWORD:?Run setup.sh first}"
+    volumes:
+      - config:/app/config
+      - data:/app/data
+  app:
+    image: "${PKG_IMAGE:-ghcr.io/yeideal/pkg-manager:2.0.1}"
+    restart: unless-stopped
+    depends_on:
+      database:
+        condition: service_healthy
+      storage:
+        condition: service_started
+      config-init:
+        condition: service_completed_successfully
+    ports:
+      - "${BIND_ADDRESS:-127.0.0.1}:${HTTP_PORT:-8089}:8080"
+    environment:
+      PUBLIC_URL: "${PUBLIC_URL:-}"
+      APP_STORAGE_MIGRATE_ICONS: "false"
+      TZ: "${TZ:-Asia/Shanghai}"
+    volumes:
+      - config:/app/config
+      - data:/app/data
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    mem_limit: 1g
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+volumes:
+  config:
+  data:
+  database:
+  storage:

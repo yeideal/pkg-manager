@@ -1,0 +1,93 @@
+name: Docker release
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Reviewed release version (without v)
+        required: true
+        type: string
+      sha256:
+        description: SHA256 of approved release JAR
+        required: true
+        type: string
+permissions:
+  contents: read
+concurrency:
+  group: docker-release
+  cancel-in-progress: false
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Download the reviewed binary
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+          HASH: ${{ inputs.sha256 }}
+        run: |
+          set -eu
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$HASH" =~ ^[a-f0-9]{64}$ ]]
+          gh release download "v$VERSION" --repo "$GITHUB_REPOSITORY" --pattern "pkg-manager-$VERSION.jar"
+          mv "pkg-manager-$VERSION.jar" pkg-manager.jar
+          printf '%s  pkg-manager.jar\n' "$HASH" | sha256sum -c -
+      - name: Build the native image and deploy the compose stack
+        run: |
+          docker build -t pkg-manager:qa .
+          sh setup.sh
+          PKG_IMAGE=pkg-manager:qa docker compose up -d
+      - name: Exercise the actual network and storage path
+        run: python3 smoke.py
+      - name: Restart and verify stored artifact survives
+        run: |
+          PKG_IMAGE=pkg-manager:qa docker compose restart app
+          for n in $(seq 1 60); do
+            if curl -fsS --max-time 5 "http://127.0.0.1:8089/p/$(cat qa/package-id)" -o qa/readback.ipa; then
+              cmp qa/synthetic.ipa qa/readback.ipa
+              exit 0
+            fi
+            sleep 2
+          done
+          exit 1
+      - name: Diagnostics
+        if: failure()
+        run: PKG_IMAGE=pkg-manager:qa docker compose ps -a
+      - name: Clean isolated CI data
+        if: always()
+        run: PKG_IMAGE=pkg-manager:qa docker compose down -v --remove-orphans || true
+  publish:
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Verify the same approved binary
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+          HASH: ${{ inputs.sha256 }}
+        run: |
+          set -eu
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$HASH" =~ ^[a-f0-9]{64}$ ]]
+          gh release download "v$VERSION" --repo "$GITHUB_REPOSITORY" --pattern "pkg-manager-$VERSION.jar"
+          mv "pkg-manager-$VERSION.jar" pkg-manager.jar
+          printf '%s  pkg-manager.jar\n' "$HASH" | sha256sum -c -
+      - name: Push both native architectures
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -eu
+          echo "$GH_TOKEN" | docker login ghcr.io -u github-actions --password-stdin
+          docker buildx create --name pkg-release --use
+          docker buildx build --platform linux/amd64,linux/arm64 --tag "ghcr.io/yeideal/pkg-manager:$VERSION" --label "org.opencontainers.image.version=$VERSION" --provenance=false --push .
+          docker buildx imagetools inspect "ghcr.io/yeideal/pkg-manager:$VERSION"
+          docker logout ghcr.io
